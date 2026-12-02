@@ -30,10 +30,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *dis = (wifi_event_sta_disconnected_t *)data;
         s_connected = false;
         xEventGroupClearBits(s_wifi_ev, WIFI_CONNECTED_BIT);
         s_retry_num++;
-        ESP_LOGW(TAG, "Wi-Fi отключён, переподключение #%d...", s_retry_num);
+        ESP_LOGW(TAG, "Wi-Fi отключён (reason=%d), переподключение #%d...",
+                 dis ? dis->reason : -1, s_retry_num);
+        vTaskDelay(pdMS_TO_TICKS(500));
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
@@ -42,6 +45,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_connected = true;
         xEventGroupSetBits(s_wifi_ev, WIFI_CONNECTED_BIT);
     }
+    
 }
 
 static void start_sntp(void)
@@ -77,7 +81,7 @@ esp_err_t wifi_net_init_and_connect(uint32_t timeout_ms)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
-    // Отключаем энергосбережение Wi-Fi для стабильного аудиострима
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     ESP_LOGI(TAG, "Подключение к Wi-Fi \"%s\"...", WIFI_SSID);
@@ -112,7 +116,7 @@ bool wifi_net_check_backend_health(void)
     esp_http_client_config_t http_cfg = {
         .url = url,
         .method = HTTP_METHOD_GET,
-        .timeout_ms = 5000,
+        .timeout_ms = 25000,
         .crt_bundle_attach = esp_crt_bundle_attach,
     };
 
