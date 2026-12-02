@@ -1,6 +1,6 @@
 #pragma once
 
-// Аппаратный MUTE усилителя TPA3118 через оптопару PC817 (резерв)
+// Аппаратный MUTE усилителя TPA3118 через оптопару PC817
 // HIGH = усилитель заглушен, LOW = усилитель активен
 #define PIN_AMP_MUTE        4
 #define AMP_MUTE_LEVEL      1
