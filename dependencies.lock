@@ -1,4 +1,14 @@
 dependencies:
+  esphome/esp-micro-speech-features:
+    component_hash: 2b720b4ed49fa9df14b24f35fd3ec8a012eddde1c8dd4709448e36a581eebd3e
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.2.3
   espressif/cjson:
     component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
     dependencies:
@@ -47,6 +57,16 @@ dependencies:
     - esp32s3
     - esp32s31
     version: 3.3.13
+  espressif/esp-nn:
+    component_hash: 8fbf80c68542745b9fe5b83f50f10c724b319fbb1e06becb78be7810ef54952a
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.1'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.6.0
   espressif/esp-sr:
     component_hash: 31c301aa50346158c85271b149a6c7473dfdf3edaa0958968f9cdfe06d4dcd45
     dependencies:
@@ -75,6 +95,20 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 2.6.2
+  espressif/esp-tflite-micro:
+    component_hash: 32d270adbc2b824c37c913e0ffc08f2ff965871cd403ab2be001e809e2069f41
+    dependencies:
+    - name: espressif/esp-nn
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^1.5.0
+    - name: idf
+      require: private
+      version: '>=5.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.4.4
   espressif/esp_new_jpeg:
     component_hash: e1e7e6991193c41ed6c9fc386702aa7821433319e7aa9c3147cd3236310cd69c
     dependencies: []
@@ -99,7 +133,9 @@ dependencies:
       type: idf
     version: 5.4.5
 direct_dependencies:
+- esphome/esp-micro-speech-features
 - espressif/esp-sr
-manifest_hash: 6dd3b92f972b51daa39f91b44bddb5994de358d4b0cd8ccbd038c010469b1822
+- espressif/esp-tflite-micro
+manifest_hash: da4ae69f8355e8c190fa476df0197a789b14bcb5d3bb753695c36196ed501b94
 target: esp32s3
 version: 2.0.0

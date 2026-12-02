@@ -1,2 +1,4 @@
 dependencies:
   espressif/esp-sr: "^2.1.5"
+  espressif/esp-tflite-micro: "^1.4.4"
+  esphome/esp-micro-speech-features: "^1.2.3"
