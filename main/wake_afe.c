@@ -1,4 +1,5 @@
 #include "wake_afe.h"
+#include "mww_runner.h"
 #include "audio_hal.h"
 
 #include <math.h>
@@ -13,7 +14,6 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
-#include "esp_wn_iface.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "model_path.h"
@@ -160,10 +160,13 @@ static void afe_fetch_task(void *arg)
         bool speaking_out = audio_hal_is_playing();
         bool in_cooldown = (now_ms - audio_hal_last_play_end_ms()) < POST_PLAY_COOLDOWN_MS;
 
+        // Детекция microWakeWord на очищенном AFE PCM.
+        bool wake_detected = mww_runner_process(res->data, n_samples);
+        
         switch (state) {
         case STATE_IDLE:
-            if (!speaking_out && !in_cooldown && res->wakeup_state == WAKENET_DETECTED) {
-                ESP_LOGI(TAG, ">>> WAKE WORD: ДЖАРВИС (индекс %d) <<<", res->wake_word_index);
+            if (!speaking_out && !in_cooldown && wake_detected) {
+                ESP_LOGI(TAG, ">>> WAKE WORD: ДЖАРВИС (microWakeWord) <<<");
                 preroll_reset();
                 s_cap_len = 0;
                 speech_ms = 0;
@@ -272,20 +275,23 @@ esp_err_t wake_afe_start(wake_cmd_callback_t on_command_cb)
         return ESP_FAIL;
     }
 
-    afe_cfg->wakenet_init = true;
-    afe_cfg->wakenet_mode = DET_MODE_90;
+    afe_cfg->wakenet_init = false;
     afe_cfg->vad_init = true;
     afe_cfg->agc_init = true;
     afe_cfg->aec_init = false;
+    afe_cfg->afe_perferred_core = 1;
     afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
     s_afe_handle = esp_afe_handle_from_config(afe_cfg);
     s_afe_data = s_afe_handle->create_from_config(afe_cfg);
     afe_config_free(afe_cfg);
 
-    if (!s_afe_data) {
-        ESP_LOGE(TAG, "Не удалось создать экземпляр AFE");
-        return ESP_FAIL;
+    // Инициализация microWakeWord после создания AFE.
+    esp_err_t mww_ret = mww_runner_init();
+
+    if (mww_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Не удалось инициализировать microWakeWord");
+        return mww_ret;
     }
 
     xTaskCreatePinnedToCore(afe_feed_task, "afe_feed", 4096, NULL, 5, NULL, 1);
