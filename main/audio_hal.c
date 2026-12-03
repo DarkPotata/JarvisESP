@@ -19,6 +19,7 @@ static const char *TAG = "AUDIO_HAL";
 
 #define DAC_OUT_RATE        44100
 #define MIC_IN_RATE         16000
+#define MIC_GAIN            2.5f   // +8 дБ для тихого голоса и речи издалека без клиппинга вблизи
 #define SPEECH_QUEUE_LEN    16
 #define RX_SCRATCH_SAMPLES  1024
 
@@ -90,7 +91,9 @@ static void amp_unmute(bool *amp_active)
     if (*amp_active) return;
     write_silence_ms(30);
     gpio_set_level(PIN_AMP_MUTE, AMP_UNMUTE_LEVEL);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    // Даём TPA3118 + PC817 полностью выйти из MUTE, чтобы не съедать начало коротких звуков
+    vTaskDelay(pdMS_TO_TICKS(50));
+    write_silence_ms(30);
     *amp_active = true;
 }
 
@@ -365,9 +368,9 @@ esp_err_t audio_hal_init(void)
     // Задача вывода звука на Core 1
     xTaskCreatePinnedToCore(audio_tx_task, "audio_tx", 6144, NULL, 6, NULL, 1);
 
-    ESP_LOGI(TAG, "Audio HAL готов: DAC I2S_0 (%d/%d/%d), MIC I2S_1 (%d/%d/%d), MUTE=%d",
+    ESP_LOGI(TAG, "Audio HAL готов: DAC I2S_0 (%d/%d/%d), MIC I2S_1 (%d/%d/%d), MUTE=%d, MIC_GAIN=%.1f",
              PIN_DAC_BCK, PIN_DAC_LCK, PIN_DAC_DIN,
-             PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD, PIN_AMP_MUTE);
+             PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD, PIN_AMP_MUTE, MIC_GAIN);
     return ESP_OK;
 }
 
@@ -460,7 +463,7 @@ esp_err_t audio_hal_mic_read(int16_t *dst_mono, size_t sample_count, uint32_t ti
             float y = x - s_dc_prev_x + 0.988f * s_dc_prev_y;
             s_dc_prev_x = x;
             s_dc_prev_y = y;
-            dst_mono[done + i] = clamp16((int32_t)y);
+            dst_mono[done + i] = clamp16((int32_t)(y * MIC_GAIN));
         }
         done += got;
         if (got == 0) break;

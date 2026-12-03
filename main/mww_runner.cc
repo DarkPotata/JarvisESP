@@ -1,4 +1,3 @@
-
 #include "mww_runner.h"
 #include <cmath>
 
@@ -13,7 +12,7 @@
 #include "frontend.h"
 #include "frontend_util.h"
 
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/micro/schema/schema_generated.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/micro/micro_allocator.h"
@@ -27,16 +26,18 @@ static const char *TAG = "MWW";
 
 #define MWW_STRIDE               3
 
-#define MWW_TENSOR_ARENA_SIZE    (48 * 1024)
-#define MWW_VARIABLE_ARENA_SIZE  1024
+#define MWW_TENSOR_ARENA_SIZE    (64 * 1024)
+#define MWW_VARIABLE_ARENA_SIZE  4096
 #define MWW_RESOURCE_VARIABLES   20
 
-#define MWW_WINDOW_SIZE          5
-#define MWW_THRESHOLD            180
-#define MWW_RELEASE_THRESHOLD    130
+// Максимальная чувствительность для тихого голоса и речи издалека.
+// Если на музыке/телевизоре пойдут ложные срабатывания — подними MWW_THRESHOLD до 105..115.
+#define MWW_WINDOW_SIZE          2
+#define MWW_THRESHOLD            90
+#define MWW_RELEASE_THRESHOLD    55
 
 #define MWW_WARMUP_SLICES        100
-#define MWW_COOLDOWN_MS          1500
+#define MWW_COOLDOWN_MS          1200
 
 extern const uint8_t jarvis_ru_tflite_start[]
     asm("_binary_jarvis_ru_tflite_start");
@@ -127,14 +128,11 @@ static void quantize_features(
     for (size_t i = 0; i < count; i++) {
         // Преобразование microfrontend uint16 -> INT8.
         // Scale = 0.1019607857, zero point = -128.
-
         int32_t value =
             ((static_cast<int32_t>(values[i]) * 256) + 333) / 666;
 
         value -= 128;
-
-        value = std::max(-128, std::min(127, value));
-
+        value = std::max<int32_t>(-128, std::min<int32_t>(127, value));
         destination[i] = static_cast<int8_t>(value);
     }
 }
@@ -170,9 +168,7 @@ static bool run_inference(void)
     uint8_t probability = s_output->data.uint8[0];
 
     s_probabilities[s_probability_index] = probability;
-
-    s_probability_index =
-        (s_probability_index + 1) % MWW_WINDOW_SIZE;
+    s_probability_index = (s_probability_index + 1) % MWW_WINDOW_SIZE;
 
     if (s_probability_count < MWW_WINDOW_SIZE) {
         s_probability_count++;
@@ -183,14 +179,19 @@ static bool run_inference(void)
     }
 
     uint32_t sum = 0;
-
     for (int i = 0; i < MWW_WINDOW_SIZE; i++) {
         sum += s_probabilities[i];
     }
 
-    uint8_t average = sum / MWW_WINDOW_SIZE;
-
+    uint8_t average = static_cast<uint8_t>(sum / MWW_WINDOW_SIZE);
     int64_t now_ms = esp_timer_get_time() / 1000;
+
+    static int64_t s_last_debug_ms = 0;
+    if (probability >= 55 && (now_ms - s_last_debug_ms) >= 400) {
+        s_last_debug_ms = now_ms;
+        ESP_LOGI(TAG, "MWW score: prob=%u avg=%u (thr=%d)",
+                 probability, average, MWW_THRESHOLD);
+    }
 
     if (average <= MWW_RELEASE_THRESHOLD) {
         s_latched = false;
@@ -224,9 +225,7 @@ esp_err_t mww_runner_init(void)
 {
     ESP_LOGI(TAG, "Initializing microWakeWord...");
 
-    const tflite::Model *model =
-        tflite::GetModel(jarvis_ru_tflite_start);
-
+    const tflite::Model *model = tflite::GetModel(jarvis_ru_tflite_start);
     if (!model || model->version() != TFLITE_SCHEMA_VERSION) {
         ESP_LOGE(TAG, "Invalid TFLite model or schema version");
         return ESP_FAIL;
@@ -255,7 +254,6 @@ esp_err_t mww_runner_init(void)
 
     if (!s_tensor_arena || !s_variable_arena) {
         ESP_LOGE(TAG, "Failed to allocate TFLite arenas");
-
         return ESP_ERR_NO_MEM;
     }
 
@@ -266,18 +264,15 @@ esp_err_t mww_runner_init(void)
         s_variable_arena,
         MWW_VARIABLE_ARENA_SIZE
     );
-
     if (!s_allocator) {
         ESP_LOGE(TAG, "Failed to create MicroAllocator");
         return ESP_FAIL;
     }
 
-    s_resource_variables =
-        tflite::MicroResourceVariables::Create(
-            s_allocator,
-            MWW_RESOURCE_VARIABLES
-        );
-
+    s_resource_variables = tflite::MicroResourceVariables::Create(
+        s_allocator,
+        MWW_RESOURCE_VARIABLES
+    );
     if (!s_resource_variables) {
         ESP_LOGE(TAG, "Failed to create resource variables");
         return ESP_FAIL;
@@ -290,7 +285,6 @@ esp_err_t mww_runner_init(void)
         MWW_TENSOR_ARENA_SIZE,
         s_resource_variables
     );
-
     if (!s_interpreter) {
         ESP_LOGE(TAG, "Failed to create interpreter");
         return ESP_ERR_NO_MEM;
@@ -303,7 +297,6 @@ esp_err_t mww_runner_init(void)
 
     s_input = s_interpreter->input(0);
     s_output = s_interpreter->output(0);
-
     if (!s_input || !s_output) {
         ESP_LOGE(TAG, "Input/output tensor is NULL");
         return ESP_FAIL;
@@ -314,7 +307,6 @@ esp_err_t mww_runner_init(void)
         s_input->dims->data[0] != 1 ||
         s_input->dims->data[1] != MWW_STRIDE ||
         s_input->dims->data[2] != MWW_FEATURES) {
-
         ESP_LOGE(TAG, "Unexpected input tensor");
         return ESP_FAIL;
     }
@@ -323,34 +315,24 @@ esp_err_t mww_runner_init(void)
         s_output->dims->size != 2 ||
         s_output->dims->data[0] != 1 ||
         s_output->dims->data[1] != 1) {
-
         ESP_LOGE(TAG, "Unexpected output tensor");
         return ESP_FAIL;
     }
 
     if (s_input->params.zero_point != -128 ||
         fabsf(s_input->params.scale - 0.1019607857f) > 0.0001f) {
-
-        ESP_LOGE(TAG, "Unexpected input quantization");
+        ESP_LOGE(TAG, "Unexpected input quantization: scale=%.8f zp=%d",
+                 s_input->params.scale, static_cast<int>(s_input->params.zero_point));
         return ESP_FAIL;
     }
 
-    ESP_LOGI(
-        TAG,
-        "Model input: [1, %d, %d], INT8",
-        MWW_STRIDE,
-        MWW_FEATURES
-    );
-
+    ESP_LOGI(TAG, "Model input: [1, %d, %d], INT8 (thr=%d, win=%d)",
+             MWW_STRIDE, MWW_FEATURES, MWW_THRESHOLD, MWW_WINDOW_SIZE);
     ESP_LOGI(TAG, "Model output: UINT8");
 
     init_frontend_config();
 
-    if (!FrontendPopulateState(
-            &s_frontend_config,
-            &s_frontend_state,
-            16000)) {
-
+    if (!FrontendPopulateState(&s_frontend_config, &s_frontend_state, 16000)) {
         ESP_LOGE(TAG, "Frontend initialization failed");
         return ESP_FAIL;
     }
@@ -362,12 +344,10 @@ esp_err_t mww_runner_init(void)
     s_probability_index = 0;
     s_probability_count = 0;
     s_feature_count = 0;
-
     s_latched = false;
     s_last_detection_ms = 0;
 
     ESP_LOGI(TAG, "microWakeWord initialized successfully");
-
     return ESP_OK;
 }
 
@@ -383,13 +363,12 @@ bool mww_runner_process(const int16_t *pcm, size_t samples)
     while (consumed_total < samples) {
         size_t processed_samples = 0;
 
-        FrontendOutput frontend_output =
-            FrontendProcessSamples(
-                &s_frontend_state,
-                pcm + consumed_total,
-                samples - consumed_total,
-                &processed_samples
-            );
+        FrontendOutput frontend_output = FrontendProcessSamples(
+            &s_frontend_state,
+            pcm + consumed_total,
+            samples - consumed_total,
+            &processed_samples
+        );
 
         if (processed_samples == 0) {
             break;
@@ -407,10 +386,7 @@ bool mww_runner_process(const int16_t *pcm, size_t samples)
             continue;
         }
 
-        for (size_t offset = 0;
-             offset < frontend_output.size;
-             offset += MWW_FEATURES) {
-
+        for (size_t offset = 0; offset < frontend_output.size; offset += MWW_FEATURES) {
             quantize_features(
                 frontend_output.values + offset,
                 MWW_FEATURES,
