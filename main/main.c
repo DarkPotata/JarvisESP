@@ -1,5 +1,7 @@
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -11,6 +13,26 @@
 #include "wifi_net.h"
 
 static const char *TAG = "JARVIS_MAIN";
+
+#define MAX_WAIT_WAVS 8
+static char s_wait_wavs[MAX_WAIT_WAVS][64];
+static int s_wait_wav_count = 0;
+static int s_wait_wav_idx = 0;
+
+static bool ends_with_wav(const char *name)
+{
+    size_t len = strlen(name);
+    return (len > 4 && strcmp(name + len - 4, ".wav") == 0);
+}
+
+static bool is_wait_phrase_file(const char *name)
+{
+    if (!ends_with_wav(name)) return false;
+    return (strncmp(name, "wait", 4) == 0 ||
+            strncmp(name, "think", 5) == 0 ||
+            strncmp(name, "ack", 3) == 0 ||
+            strncmp(name, "min", 3) == 0);
+}
 
 static esp_err_t mount_spiffs(void)
 {
@@ -28,10 +50,27 @@ static esp_err_t mount_spiffs(void)
     size_t total = 0, used = 0;
     esp_spiffs_info("storage", &total, &used);
     ESP_LOGI(TAG, "SPIFFS готов: %u / %u КБ", (unsigned)(used / 1024), (unsigned)(total / 1024));
+
+    // Логируем содержимое /spiffs и автоматически находим фразы ожидания ("Минутку, сэр" и т.п.)
+    s_wait_wav_count = 0;
+    DIR *dir = opendir("/spiffs");
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            ESP_LOGI(TAG, "  SPIFFS файл: /spiffs/%s", ent->d_name);
+            if (is_wait_phrase_file(ent->d_name) && s_wait_wav_count < MAX_WAIT_WAVS) {
+                snprintf(s_wait_wavs[s_wait_wav_count], sizeof(s_wait_wavs[0]),
+                         "/spiffs/%.50s", ent->d_name);
+                s_wait_wav_count++;
+            }
+        }
+        closedir(dir);
+    }
+    ESP_LOGI(TAG, "Найдено фраз ожидания после запроса: %d", s_wait_wav_count);
     return ESP_OK;
 }
 
-// Колбэк Сборки 1: подтверждаем запись команды и выводим её параметры.
+// Колбэк Сборки 1: подтверждаем запись команды и проигрываем фразу ожидания.
 // В Сборке 2 сюда напрямую подключится jarvis_api_ask_voice_stream().
 static void on_voice_command(const int16_t *pcm, size_t samples, uint32_t sample_rate)
 {
@@ -50,6 +89,14 @@ static void on_voice_command(const int16_t *pcm, size_t samples, uint32_t sample
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
     audio_hal_enqueue_wav("/spiffs/chime_wake.wav");
+
+    if (s_wait_wav_count > 0) {
+        const char *wait_wav = s_wait_wavs[s_wait_wav_idx];
+        s_wait_wav_idx = (s_wait_wav_idx + 1) % s_wait_wav_count;
+        audio_hal_enqueue_wav(wait_wav);
+    } else {
+        ESP_LOGW(TAG, "Фразы ожидания (wait_*.wav / think_*.wav) не найдены в /spiffs — проверь имена файлов выше в логе");
+    }
 }
 
 void app_main(void)
