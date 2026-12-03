@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
@@ -21,15 +22,21 @@
 
 static const char *TAG = "JARVIS_API";
 
-#define API_TASK_STACK_BYTES        10240
-#define API_TASK_PRIO               5
-#define API_HTTP_TIMEOUT_MS         45000
-#define API_RX_CHUNK_BYTES          8192
-#define API_TX_CHUNK_BYTES          8192
-#define API_LINE_INIT_CAP           (64 * 1024)
-#define API_LINE_MAX_CAP            (1536 * 1024)
-#define API_KEEPALIVE_INTERVAL_SEC  120   // Пинг /health раз в 2 мин (0 = отключить)
-#define MP_BOUNDARY                 "----JarvisESPBoundary7MA4YWxk"
+#define API_TASK_STACK_BYTES            10240
+#define API_TASK_PRIO                   5
+#define API_HTTP_TIMEOUT_MS             45000
+#define API_RX_CHUNK_BYTES              8192
+#define API_TX_CHUNK_BYTES              8192
+#define API_LINE_INIT_CAP               (64 * 1024)
+#define API_LINE_MAX_CAP                (1536 * 1024)
+
+// Умный keep-alive: пинг раз в 2 мин, пауза ночью (00:00–07:00) и после 2 ч простоя
+#define API_KEEPALIVE_INTERVAL_SEC      120
+#define API_KEEPALIVE_IDLE_OFF_SEC      (2 * 60 * 60)
+#define API_KEEPALIVE_NIGHT_START_HOUR  0
+#define API_KEEPALIVE_NIGHT_END_HOUR    7
+
+#define MP_BOUNDARY                     "----JarvisESPBoundary7MA4YWxk"
 
 typedef struct {
     int16_t *pcm;
@@ -41,6 +48,7 @@ typedef struct {
 static QueueHandle_t s_job_q = NULL;
 static volatile bool s_busy = false;
 static volatile int64_t s_last_backend_ok_ms = 0;
+static volatile int64_t s_last_user_activity_ms = 0;
 static char s_session_id[96] = {0};
 static jarvis_followup_cb_t s_followup_cb = NULL;
 
@@ -570,6 +578,22 @@ static void api_worker_task(void *arg)
     }
 }
 
+static bool is_keepalive_night_hours(int *out_hour, int *out_min)
+{
+    time_t now = 0;
+    time(&now);
+    if (now < 1700000000) {
+        // Время по SNTP ещё не синхронизировано
+        return false;
+    }
+    struct tm tm_now = {0};
+    localtime_r(&now, &tm_now);
+    if (out_hour) *out_hour = tm_now.tm_hour;
+    if (out_min) *out_min = tm_now.tm_min;
+    return (tm_now.tm_hour >= API_KEEPALIVE_NIGHT_START_HOUR &&
+            tm_now.tm_hour < API_KEEPALIVE_NIGHT_END_HOUR);
+}
+
 static bool ping_health_once(int timeout_ms)
 {
     if (!wifi_net_is_connected()) return false;
@@ -608,19 +632,50 @@ static void health_warmup_task(void *arg)
 {
     (void)arg;
 
-    // 1. Первичный прогрев контейнера при старте (до 2 попыток по 45 с)
+    // Ждём появления Wi-Fi, даже если роутер ответил позже таймаута при старте
+    while (!wifi_net_is_connected()) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
+    s_last_user_activity_ms = esp_timer_get_time() / 1000;
+
+    // 1. Первичный прогрев контейнера при включении (до 2 попыток по 45 с)
     for (int attempt = 1; attempt <= 2; attempt++) {
         if (ping_health_once(45000)) break;
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 
-    // 2. Периодический keep-alive, чтобы Yandex Cloud не усыплял контейнер в ноль
+    // 2. Периодический keep-alive: выкл ночью (00:00–07:00) и после 2 часов простоя
 #if API_KEEPALIVE_INTERVAL_SEC > 0
+    int pause_reason = 0; // 0=активен, 1=ночь, 2=простой > 2ч
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(10000));
         if (!wifi_net_is_connected() || s_busy) continue;
 
+        int cur_h = -1, cur_m = -1;
+        if (is_keepalive_night_hours(&cur_h, &cur_m)) {
+            if (pause_reason != 1) {
+                ESP_LOGI(TAG, "Keep-alive на паузе: ночной режим (%02d:%02d, тихо 00:00-07:00)",
+                         cur_h, cur_m);
+                pause_reason = 1;
+            }
+            continue;
+        }
+
         int64_t now_ms = esp_timer_get_time() / 1000;
+        if ((now_ms - s_last_user_activity_ms) >= (int64_t)API_KEEPALIVE_IDLE_OFF_SEC * 1000) {
+            if (pause_reason != 2) {
+                ESP_LOGI(TAG, "Keep-alive на паузе: простой более 2 часов");
+                pause_reason = 2;
+            }
+            continue;
+        }
+
+        if (pause_reason != 0) {
+            ESP_LOGI(TAG, "Keep-alive возобновлён");
+            pause_reason = 0;
+        }
+
         if ((now_ms - s_last_backend_ok_ms) >= (int64_t)API_KEEPALIVE_INTERVAL_SEC * 1000) {
             ping_health_once(35000);
         }
@@ -655,6 +710,8 @@ esp_err_t jarvis_api_submit_voice(const int16_t *pcm, size_t samples,
     int16_t *copy = (int16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!copy) return ESP_ERR_NO_MEM;
     memcpy(copy, pcm, bytes);
+
+    s_last_user_activity_ms = esp_timer_get_time() / 1000;
 
     voice_job_t job = {
         .pcm = copy,

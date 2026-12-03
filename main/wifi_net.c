@@ -23,10 +23,25 @@ static const char *TAG = "WIFI_NET";
 
 static EventGroupHandle_t s_wifi_ev = NULL;
 static volatile bool s_connected = false;
+static bool s_sntp_started = false;
 static int s_retry_num = 0;
+
+static void start_sntp(void)
+{
+    if (s_sntp_started) return;
+    s_sntp_started = true;
+
+    setenv("TZ", "MSK-3", 1);
+    tzset();
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_init();
+    ESP_LOGI(TAG, "SNTP запущен (TZ=MSK-3)");
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -42,18 +57,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGI(TAG, "Wi-Fi подключён, IP: " IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
         s_connected = true;
+        start_sntp();
         xEventGroupSetBits(s_wifi_ev, WIFI_CONNECTED_BIT);
     }
-    
-}
-
-static void start_sntp(void)
-{
-    setenv("TZ", "MSK-3", 1);
-    tzset();
-    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_init();
 }
 
 esp_err_t wifi_net_init_and_connect(uint32_t timeout_ms)
@@ -76,21 +82,17 @@ esp_err_t wifi_net_init_and_connect(uint32_t timeout_ms)
     strncpy((char *)wifi_cfg.sta.ssid, WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
     strncpy((char *)wifi_cfg.sta.password, WIFI_PASS, sizeof(wifi_cfg.sta.password) - 1);
     wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    wifi_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wifi_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(60)); // 15 дБм вместо 20 — при -42 dBm запас огромный, а просадок по 5В/USB нет
 
     ESP_LOGI(TAG, "Подключение к Wi-Fi \"%s\"...", WIFI_SSID);
     EventBits_t bits = xEventGroupWaitBits(s_wifi_ev, WIFI_CONNECTED_BIT,
                                            pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
     if (bits & WIFI_CONNECTED_BIT) {
-        start_sntp();
         return ESP_OK;
     }
 
@@ -118,7 +120,7 @@ bool wifi_net_check_backend_health(void)
     esp_http_client_config_t http_cfg = {
         .url = url,
         .method = HTTP_METHOD_GET,
-        .timeout_ms = 25000,
+        .timeout_ms = 35000,
         .crt_bundle_attach = esp_crt_bundle_attach,
     };
 

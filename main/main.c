@@ -129,11 +129,11 @@ void app_main(void)
     ESP_ERROR_CHECK(jarvis_api_init(on_followup_requested));
 
     if (wifi_net_init_and_connect(15000) == ESP_OK) {
-        jarvis_api_start_health_warmup();
         audio_hal_enqueue_wav("/spiffs/sys_ready.wav");
     } else {
         audio_hal_enqueue_wav("/spiffs/err_wifi.wav");
     }
+    jarvis_api_start_health_warmup();
 
     audio_hal_wait_idle(10000);
 
