@@ -32,9 +32,9 @@ static const char *TAG = "MWW";
 
 // Максимальная чувствительность для тихого голоса и речи издалека.
 // Если на музыке/телевизоре пойдут ложные срабатывания — подними MWW_THRESHOLD до 105..115.
-#define MWW_WINDOW_SIZE          2
-#define MWW_THRESHOLD            90
-#define MWW_RELEASE_THRESHOLD    55
+#define MWW_WINDOW_SIZE          3
+#define MWW_THRESHOLD            105
+#define MWW_RELEASE_THRESHOLD    65
 
 #define MWW_WARMUP_SLICES        100
 #define MWW_COOLDOWN_MS          1200

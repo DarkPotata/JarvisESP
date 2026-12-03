@@ -19,7 +19,7 @@ static const char *TAG = "AUDIO_HAL";
 
 #define DAC_OUT_RATE        44100
 #define MIC_IN_RATE         16000
-#define MIC_GAIN            2.5f   // +8 дБ для тихого голоса и речи издалека без клиппинга вблизи
+#define MIC_GAIN            1.5f   // +8 дБ для тихого голоса и речи издалека без клиппинга вблизи
 #define SPEECH_QUEUE_LEN    16
 #define RX_SCRATCH_SAMPLES  1024
 

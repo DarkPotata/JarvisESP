@@ -6,6 +6,7 @@ idf_component_register(
         "wifi_net.c"
         "wake_afe.c"
         "mww_runner.cc"
+        "jarvis_api.c"
 
     INCLUDE_DIRS
         "."

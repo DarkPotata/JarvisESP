@@ -9,6 +9,7 @@
 #include "nvs_flash.h"
 
 #include "audio_hal.h"
+#include "jarvis_api.h"
 #include "wake_afe.h"
 #include "wifi_net.h"
 
@@ -51,7 +52,6 @@ static esp_err_t mount_spiffs(void)
     esp_spiffs_info("storage", &total, &used);
     ESP_LOGI(TAG, "SPIFFS готов: %u / %u КБ", (unsigned)(used / 1024), (unsigned)(total / 1024));
 
-    // Логируем содержимое /spiffs и автоматически находим фразы ожидания ("Минутку, сэр" и т.п.)
     s_wait_wav_count = 0;
     DIR *dir = opendir("/spiffs");
     if (dir) {
@@ -70,9 +70,15 @@ static esp_err_t mount_spiffs(void)
     return ESP_OK;
 }
 
-// Колбэк Сборки 1: подтверждаем запись команды и проигрываем фразу ожидания.
-// В Сборке 2 сюда напрямую подключится jarvis_api_ask_voice_stream().
-static void on_voice_command(const int16_t *pcm, size_t samples, uint32_t sample_rate)
+static void on_followup_requested(bool expect_followup)
+{
+    if (expect_followup) {
+        wake_afe_trigger_followup();
+    }
+}
+
+static void on_voice_command(const int16_t *pcm, size_t samples,
+                             uint32_t sample_rate, bool in_dialogue)
 {
     double sum_sq = 0.0;
     for (size_t i = 0; i < samples; i++) {
@@ -81,27 +87,32 @@ static void on_voice_command(const int16_t *pcm, size_t samples, uint32_t sample
     }
     double rms = (samples > 0) ? sqrt(sum_sq / (double)samples) : 0.0;
 
-    ESP_LOGI(TAG, "Команда готова к отправке: %.2f сек | %u Б | RMS=%.1f | PSRAM=%u КБ | SRAM=%u КБ",
+    ESP_LOGI(TAG, "Команда готова: %.2f сек | %u Б | RMS=%.1f | dlg=%d | PSRAM=%u КБ | SRAM=%u КБ",
              (float)samples / (float)sample_rate,
              (unsigned)(samples * sizeof(int16_t)),
              rms,
+             in_dialogue,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
-    audio_hal_enqueue_wav("/spiffs/chime_wake.wav");
+    esp_err_t api_err = jarvis_api_submit_voice(pcm, samples, sample_rate, in_dialogue);
+    if (api_err != ESP_OK) {
+        ESP_LOGW(TAG, "Запрос не отправлен (%s) — фразу ожидания не играем",
+                 esp_err_to_name(api_err));
+        return;
+    }
 
+    audio_hal_enqueue_wav("/spiffs/chime_wake.wav");
     if (s_wait_wav_count > 0) {
         const char *wait_wav = s_wait_wavs[s_wait_wav_idx];
         s_wait_wav_idx = (s_wait_wav_idx + 1) % s_wait_wav_count;
         audio_hal_enqueue_wav(wait_wav);
-    } else {
-        ESP_LOGW(TAG, "Фразы ожидания (wait_*.wav / think_*.wav) не найдены в /spiffs — проверь имена файлов выше в логе");
     }
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== Запуск JarvisESP (Сборка 1) ===");
+    ESP_LOGI(TAG, "=== Запуск JarvisESP (Сборка 2) ===");
     ESP_LOGI(TAG, "Свободно: PSRAM=%u КБ, Internal RAM=%u КБ",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
@@ -115,21 +126,17 @@ void app_main(void)
 
     ESP_ERROR_CHECK(mount_spiffs());
     ESP_ERROR_CHECK(audio_hal_init());
+    ESP_ERROR_CHECK(jarvis_api_init(on_followup_requested));
 
-    // Wi-Fi + проверка бэкенда + звуковое приветствие
     if (wifi_net_init_and_connect(15000) == ESP_OK) {
-        if (wifi_net_check_backend_health()) {
-            audio_hal_enqueue_wav("/spiffs/sys_ready.wav");
-        } else {
-            audio_hal_enqueue_wav("/spiffs/err_server.wav");
-        }
+        jarvis_api_start_health_warmup();
+        audio_hal_enqueue_wav("/spiffs/sys_ready.wav");
     } else {
         audio_hal_enqueue_wav("/spiffs/err_wifi.wav");
     }
 
     audio_hal_wait_idle(10000);
 
-    // Запуск оффлайн-распознавания "Джарвис"
     ESP_ERROR_CHECK(wake_afe_start(on_voice_command));
     ESP_LOGI(TAG, "Система в строю. Скажите \"Джарвис\"!");
 }

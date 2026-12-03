@@ -1,6 +1,7 @@
 #include "wake_afe.h"
-#include "mww_runner.h"
 #include "audio_hal.h"
+#include "jarvis_api.h"
+#include "mww_runner.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -26,17 +27,18 @@ static const char *TAG = "WAKE_AFE";
 #define PREROLL_MS              400
 #define PREROLL_SAMPLES         ((AFE_SAMPLE_RATE * PREROLL_MS) / 1000)
 
-#define WAKE_VAD_IGNORE_MS      380   // Игнорируем хвост VAD от самого слова "Джарвис"
-#define WAKE_PAUSE_WINDOW_MS    850   // Пауза > 850 мс -> играем wake_1..3.wav
-#define SPEECH_CONFIRM_MS       220   // Устойчивая речь выше фона для слитной фразы
-#define CMD_WAIT_TIMEOUT_MS     4500  // Сколько ждём начала фразы после "Да, сэр"
-#define CMD_END_SILENCE_MS      900   // Тишина в конце команды
-#define POST_PLAY_COOLDOWN_MS   300   // Защита от самосрабатывания на эхо
+#define WAKE_VAD_IGNORE_MS      250   // Игнорируем хвост VAD от самого слова "Джарвис"
+#define WAKE_PAUSE_WINDOW_MS    650   // Пауза > 650 мс -> играем wake_1..3.wav
+#define SPEECH_CONFIRM_MS       140   // Устойчивая речь выше фона для слитной фразы
+#define CMD_WAIT_TIMEOUT_MS     4500  // Ожидание начала фразы после "Да, сэр"
+#define FOLLOWUP_WAIT_MS        6000  // Ожидание ответной реплики в режиме диалога
+#define CMD_END_SILENCE_MS      650   // Тишина в конце команды (быстрее отправка)
+#define CMD_END_TRIM_MS         350   // Сколько тишины срезаем с хвоста записи
+#define POST_PLAY_COOLDOWN_MS   350   // Защита от эха в комнате после речи колонки
+#define MWW_FLUSH_FRAMES        15    // ~480 мс тишины для сброса окна MWW после речи
 
-// Минимальный порог энергии голоса и коэффициент превышения над фоном
-// для защиты от ложной "слитной фразы" при фоновой музыке/шуме
-#define CONTINUOUS_MIN_RMS      350.0f
-#define CONTINUOUS_SNR_RATIO    2.2f
+#define CONTINUOUS_MIN_RMS      220.0f
+#define CONTINUOUS_SNR_RATIO    1.45f
 
 typedef enum {
     STATE_IDLE = 0,
@@ -49,6 +51,7 @@ typedef enum {
 static const esp_afe_sr_iface_t *s_afe_handle = NULL;
 static esp_afe_sr_data_t *s_afe_data = NULL;
 static wake_cmd_callback_t s_cmd_cb = NULL;
+static volatile bool s_followup_req = false;
 
 static int16_t *s_cap_buf = NULL;
 static size_t s_cap_len = 0;
@@ -56,6 +59,8 @@ static size_t s_cap_len = 0;
 static int16_t *s_preroll_buf = NULL;
 static size_t s_preroll_head = 0;
 static size_t s_preroll_count = 0;
+
+static const int16_t s_zero_frame[512] = {0};
 
 static float calc_frame_rms(const int16_t *samples, size_t n)
 {
@@ -101,6 +106,17 @@ static void capture_append(const int16_t *samples, size_t n)
     if (n > 0) {
         memcpy(s_cap_buf + s_cap_len, samples, n * sizeof(int16_t));
         s_cap_len += n;
+    }
+}
+
+static void mww_feed_silence(size_t n_samples)
+{
+    size_t off = 0;
+    while (off < n_samples) {
+        size_t chunk = n_samples - off;
+        if (chunk > 512) chunk = 512;
+        (void)mww_runner_process(s_zero_frame, chunk);
+        off += chunk;
     }
 }
 
@@ -163,6 +179,8 @@ static void afe_fetch_task(void *arg)
     int speech_ms = 0;
     int silence_ms = 0;
     float bg_rms = 200.0f;
+    bool in_dialogue_turn = false;
+    int mww_flush_frames = 0;
 
     ESP_LOGI(TAG, "Fetch task запущен — жду слово \"Джарвис\"...");
 
@@ -179,18 +197,43 @@ static void afe_fetch_task(void *arg)
 
         bool speaking_out = audio_hal_is_playing();
         bool in_cooldown = (now_ms - audio_hal_last_play_end_ms()) < POST_PLAY_COOLDOWN_MS;
-
-        // Детекция microWakeWord на очищенном AFE PCM.
-        bool wake_detected = mww_runner_process(res->data, n_samples);
+        bool api_busy = jarvis_api_is_busy();
 
         switch (state) {
         case STATE_IDLE:
-            // Плавно отслеживаем уровень фонового шума/музыки в комнате
-            if (!speaking_out && !in_cooldown && res->vad_state == VAD_SILENCE) {
+            if (speaking_out || in_cooldown || api_busy) {
+                mww_flush_frames = MWW_FLUSH_FRAMES;
+                break;
+            }
+
+            // Переход в продолжение диалога по команде бэкенда (expect_followup=true)
+            if (s_followup_req) {
+                s_followup_req = false;
+                in_dialogue_turn = true;
+                preroll_reset();
+                s_cap_len = 0;
+                speech_ms = 0;
+                silence_ms = 0;
+                state_start_ms = now_ms;
+                state = STATE_WAIT_CMD_START;
+                ESP_LOGI(TAG, "Режим диалога: слушаю продолжение без \"Джарвис\"...");
+                break;
+            }
+
+            // Сбрасываем хвост MWW тишиной после окончания речи колонки
+            if (mww_flush_frames > 0) {
+                mww_feed_silence(n_samples);
+                mww_flush_frames--;
+                break;
+            }
+
+            if (res->vad_state == VAD_SILENCE) {
                 bg_rms = 0.96f * bg_rms + 0.04f * frame_rms;
             }
-            if (!speaking_out && !in_cooldown && wake_detected) {
+
+            if (mww_runner_process(res->data, n_samples)) {
                 ESP_LOGI(TAG, ">>> WAKE WORD: ДЖАРВИС (bg_rms=%.1f) <<<", bg_rms);
+                in_dialogue_turn = false;
                 preroll_reset();
                 s_cap_len = 0;
                 speech_ms = 0;
@@ -214,8 +257,8 @@ static void afe_fetch_task(void *arg)
                         state = STATE_RECORDING;
                         break;
                     }
-                } else {
-                    speech_ms = 0;
+                } else if (speech_ms > 0) {
+                    speech_ms = (speech_ms > frame_ms / 2) ? (speech_ms - frame_ms / 2) : 0;
                 }
             }
             if ((now_ms - state_start_ms) >= WAKE_PAUSE_WINDOW_MS) {
@@ -223,7 +266,8 @@ static void afe_fetch_task(void *arg)
                 if (idx == s_last_wake_idx) idx = (idx + 1) % 3;
                 s_last_wake_idx = idx;
                 const char *wav = kWakeFiles[idx];
-                ESP_LOGI(TAG, "Пауза после активации -> отвечаю %s", wav);
+                ESP_LOGI(TAG, "Пауза после активации (bg=%.0f, gate=%.0f) -> отвечаю %s",
+                         bg_rms, voice_gate, wav);
                 audio_hal_enqueue_wav(wav);
                 state_start_ms = now_ms;
                 state = STATE_PLAYING_WAKE;
@@ -242,11 +286,12 @@ static void afe_fetch_task(void *arg)
             }
             break;
 
-        case STATE_WAIT_CMD_START:
+        case STATE_WAIT_CMD_START: {
             preroll_push(res->data, n_samples);
+            int wait_limit = in_dialogue_turn ? FOLLOWUP_WAIT_MS : CMD_WAIT_TIMEOUT_MS;
             if (res->vad_state == VAD_SPEECH) {
                 speech_ms += frame_ms;
-                if (speech_ms >= 120) {
+                if (speech_ms >= 100) {
                     preroll_copy_to_capture();
                     silence_ms = 0;
                     state = STATE_RECORDING;
@@ -254,12 +299,15 @@ static void afe_fetch_task(void *arg)
                 }
             } else {
                 speech_ms = 0;
-                if ((now_ms - state_start_ms) >= CMD_WAIT_TIMEOUT_MS) {
+                if ((now_ms - state_start_ms) >= wait_limit) {
                     ESP_LOGI(TAG, "Таймаут ожидания команды — возврат в режим сна");
+                    in_dialogue_turn = false;
+                    mww_flush_frames = MWW_FLUSH_FRAMES;
                     state = STATE_IDLE;
                 }
             }
             break;
+        }
 
         case STATE_RECORDING:
             capture_append(res->data, n_samples);
@@ -270,21 +318,28 @@ static void afe_fetch_task(void *arg)
             }
 
             if (silence_ms >= CMD_END_SILENCE_MS || s_cap_len >= MAX_CMD_SAMPLES) {
-                size_t trim = (AFE_SAMPLE_RATE * 500) / 1000;
-                if (s_cap_len > trim + (AFE_SAMPLE_RATE * 300) / 1000) {
+                size_t trim = (AFE_SAMPLE_RATE * CMD_END_TRIM_MS) / 1000;
+                if (s_cap_len > trim + (AFE_SAMPLE_RATE * 250) / 1000) {
                     s_cap_len -= trim;
                 }
                 ESP_LOGI(TAG, "Запись завершена: %.2f сек (%u сэмплов)",
                          (float)s_cap_len / (float)AFE_SAMPLE_RATE, (unsigned)s_cap_len);
 
                 if (s_cmd_cb && s_cap_len > 0) {
-                    s_cmd_cb(s_cap_buf, s_cap_len, AFE_SAMPLE_RATE);
+                    s_cmd_cb(s_cap_buf, s_cap_len, AFE_SAMPLE_RATE, in_dialogue_turn);
                 }
+                in_dialogue_turn = false;
+                mww_flush_frames = MWW_FLUSH_FRAMES;
                 state = STATE_IDLE;
             }
             break;
         }
     }
+}
+
+void wake_afe_trigger_followup(void)
+{
+    s_followup_req = true;
 }
 
 esp_err_t wake_afe_start(wake_cmd_callback_t on_command_cb)
@@ -316,11 +371,11 @@ esp_err_t wake_afe_start(wake_cmd_callback_t on_command_cb)
 
     afe_cfg->wakenet_init = false;
     afe_cfg->vad_init = true;
-    afe_cfg->vad_mode = VAD_MODE_3;
+    afe_cfg->vad_mode = VAD_MODE_1;
     afe_cfg->vad_min_noise_ms = 200;
     afe_cfg->agc_init = true;
     afe_cfg->agc_mode = AFE_AGC_MODE_WEBRTC;
-    afe_cfg->agc_compression_gain_db = 15;
+    afe_cfg->agc_compression_gain_db = 9;
     afe_cfg->aec_init = false;
     afe_cfg->afe_perferred_core = 1;
     afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
